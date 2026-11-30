@@ -22,9 +22,15 @@ import json
 import os
 import re
 import shutil
+import tarfile
+from io import StringIO
+from multiprocessing import get_context
+from pathlib import Path
+from tempfile import gettempdir
 from tempfile import mkdtemp
 from tempfile import NamedTemporaryFile
 from tempfile import TemporaryDirectory
+from traceback import format_exc
 from unittest import TestCase
 from unittest.mock import ANY
 from unittest.mock import patch
@@ -58,6 +64,7 @@ from nise.report import _write_manifest
 from nise.report import aws_create_marketplace_report
 from nise.report import aws_create_report
 from nise.report import azure_create_report
+from nise.report import create_temporary_copy
 from nise.report import default_currency
 from nise.report import gcp_create_report
 from nise.report import gcp_route_file
@@ -67,6 +74,80 @@ from nise.report import post_payload_to_ingest_service
 from nise.report import write_gcp_file
 
 fake = faker.Faker()
+
+
+def _run_concurrent_ocp_upload(connection, work_dir, temp_dir, marker, upload_option):  # noqa: C901
+    """Generate marked CSVs in a child process, pausing at both original race windows."""
+    try:
+        os.chdir(work_dir)
+        source_paths = []
+        uploads = []
+
+        class MarkerGenerator:
+            def __init__(self, *args):
+                self.ocp_report_generation = OCP_REPORT_TYPE_TO_COLS
+
+            def generate_data(self, report_type):
+                for _ in range(3):
+                    yield {"node": marker, "namespace": marker}
+
+        def record_csv(output_file, data, header):
+            source_paths.append(output_file)
+            _write_csv(output_file, data, header)
+
+        def synchronize(phase, payload):
+            connection.send((phase, payload))
+            if not connection.poll(60):
+                raise TimeoutError(f"Parent did not release {phase}")
+            connection.recv()
+
+        first_copy = True
+
+        def synchronized_copy(source, filename, directory):
+            nonlocal first_copy
+            if first_copy:
+                first_copy = False
+                # Both runs must finish writing sources before either reads them for staging.
+                synchronize("sources_ready", source_paths)
+            result = create_temporary_copy(source, filename, directory)
+            if filename == "manifest.json":
+                # Both manifests must be staged before either run builds an archive.
+                synchronize("manifest_ready", result)
+            return result
+
+        def capture_upload(destination, archive_path, key=None):
+            with tarfile.open(archive_path, "r:gz") as archive:
+                members = {os.path.basename(member.name): member for member in archive if member.isfile()}
+                manifest = json.load(archive.extractfile(members.pop("manifest.json")))
+                csv_markers = {}
+                for name, member in members.items():
+                    rows = csv.DictReader(StringIO(archive.extractfile(member).read().decode()))
+                    csv_markers[name] = [row.get("node") or row.get("namespace") for row in rows]
+                uploads.append((manifest, csv_markers, key))
+
+        options = {
+            "start_date": datetime.datetime(2024, 1, 2, tzinfo=datetime.UTC),
+            "end_date": datetime.datetime(2024, 1, 3, tzinfo=datetime.UTC),
+            "ocp_cluster_id": "parallel-test",
+            "ros_ocp_info": True,
+            "row_limit": 2,
+            "write_monthly": False,
+            upload_option: "mock-upload",
+        }
+        with (
+            patch("tempfile.tempdir", temp_dir),
+            patch("nise.report.OCPGenerator", MarkerGenerator),
+            patch("nise.report._write_csv", record_csv),
+            patch("nise.report.create_temporary_copy", synchronized_copy),
+            patch("nise.report.ocp_route_file", capture_upload),
+            patch("nise.report.ocp_route_file_minio", capture_upload),
+        ):
+            ocp_create_report(options)
+        connection.send(("complete", uploads))
+    except Exception:
+        connection.send(("error", format_exc()))
+    finally:
+        connection.close()
 
 
 class MiscReportTestCase(TestCase):
@@ -625,6 +706,53 @@ class MiscReportTestCase(TestCase):
         static_currency = "NOK"
         updated_currency = default_currency(currency, static_currency)
         self.assertEqual(updated_currency, "AUD")
+
+    def test_create_temporary_copy_relative_dir(self):
+        """Test that a relative temp_dir_name resolves under the system tempdir."""
+        source = NamedTemporaryFile(mode="w", delete=False)
+        source.write("data")
+        source.close()
+        self.addCleanup(os.remove, source.name)
+
+        rel_dir = f"nise_test_{os.getpid()}"
+        expected_dir = os.path.join(gettempdir(), rel_dir)
+        self.addCleanup(shutil.rmtree, expected_dir, ignore_errors=True)
+
+        temp_path = create_temporary_copy(source.name, "copy.txt", rel_dir)
+
+        self.assertEqual(temp_path, os.path.join(expected_dir, "copy.txt"))
+        self.assertTrue(os.path.isfile(temp_path))
+
+    def test_create_temporary_copy_absolute_existing_dir(self):
+        """Test that an absolute, existing dir is used as-is."""
+        source = NamedTemporaryFile(mode="w", delete=False)
+        source.write("data")
+        source.close()
+        self.addCleanup(os.remove, source.name)
+
+        dest_dir = mkdtemp()
+        self.addCleanup(shutil.rmtree, dest_dir, ignore_errors=True)
+
+        temp_path = create_temporary_copy(source.name, "copy.txt", dest_dir)
+
+        self.assertEqual(temp_path, os.path.join(dest_dir, "copy.txt"))
+        self.assertTrue(os.path.isfile(temp_path))
+
+    def test_create_temporary_copy_absolute_nonexistent_dir(self):
+        """Test that an absolute dir that does not exist yet is created (regression)."""
+        source = NamedTemporaryFile(mode="w", delete=False)
+        source.write("data")
+        source.close()
+        self.addCleanup(os.remove, source.name)
+
+        parent = mkdtemp()
+        self.addCleanup(shutil.rmtree, parent, ignore_errors=True)
+        dest_dir = os.path.join(parent, "does", "not", "exist")
+
+        temp_path = create_temporary_copy(source.name, "copy.txt", dest_dir)
+
+        self.assertEqual(temp_path, os.path.join(dest_dir, "copy.txt"))
+        self.assertTrue(os.path.isfile(temp_path))
 
 
 class AWSReportTestCase(TestCase):
@@ -1438,6 +1566,154 @@ class OCPReportTestCase(TestCase):
             month_output_file_name = f"{calendar.month_name[now.month]}-{now.year}-{cluster_id}-{report_type}"
             expected_month_output_file = f"{os.getcwd()}/{month_output_file_name}.csv"
             self.assertFalse(os.path.isfile(expected_month_output_file))
+
+    def test_ocp_create_report_upload_without_write_monthly(self):
+        """Test that uploading without write_monthly keeps source CSVs out of cwd and leaks no temp dirs."""
+        now = datetime.datetime.now().replace(microsecond=0, second=0, minute=0, hour=0)
+        one_day = datetime.timedelta(days=1)
+        yesterday = now - one_day
+        cluster_id = "11112222"
+        mock_minio_url = "fake-minio-url"
+        options = {
+            "start_date": yesterday,
+            "end_date": now,
+            "ocp_cluster_id": cluster_id,
+            "ros_ocp_info": True,
+            "minio_upload": mock_minio_url,
+        }
+        fix_dates(options, "ocp")
+
+        with (
+            patch("nise.report.post_payload_to_minio") as mock_upload,
+            patch("nise.report._write_csv", wraps=_write_csv) as mock_write,
+            patch("nise.report.create_temporary_copy", wraps=create_temporary_copy) as mock_copy,
+        ):
+            mock_upload.return_value.status_code = 200
+            ocp_create_report(options)
+
+        mock_upload.assert_called_with(mock_minio_url, ANY, ANY)
+        self.assertTrue(mock_write.called)
+        self.assertTrue(mock_copy.called)
+        source_dirs = {os.path.dirname(call.args[0]) for call in mock_write.call_args_list}
+        staging_dirs = {call.args[2] for call in mock_copy.call_args_list}
+        # Inspect the actual write paths, not cwd after successful cleanup.
+        self.assertNotIn(os.getcwd(), source_dirs)
+        self.assertTrue(source_dirs.isdisjoint(staging_dirs))
+        for temp_dir in source_dirs | staging_dirs:
+            self.assertFalse(os.path.exists(temp_dir))
+
+    def test_ocp_create_report_concurrent_uploads(self):
+        """Same-cluster uploads without write_monthly keep their CSVs and manifests private."""
+        for upload_option in ("insights_upload", "minio_upload"):
+            with self.subTest(upload_option=upload_option):
+                self._assert_concurrent_uploads(upload_option)
+
+    def _assert_concurrent_uploads(self, upload_option):
+        expected_names = {
+            f"January-2024-parallel-test-{report_type}-{part}.csv"
+            for report_type in OCP_REPORT_TYPE_TO_COLS
+            for part in (1, 2)
+        }
+        markers = ("run-a", "run-b")
+        context = get_context("spawn")
+        workers = []
+
+        with TemporaryDirectory() as root:
+            work_dir = os.path.join(root, "output")
+            temp_dir = os.path.join(root, "temp")
+            os.mkdir(work_dir)
+            os.mkdir(temp_dir)
+            for name in expected_names:
+                with open(os.path.join(work_dir, name), "w") as file:
+                    file.write("existing local file\n")
+
+            try:
+                for marker in markers:
+                    parent, child = context.Pipe()
+                    process = context.Process(
+                        target=_run_concurrent_ocp_upload,
+                        args=(child, work_dir, temp_dir, marker, upload_option),
+                    )
+                    try:
+                        process.start()
+                    finally:
+                        child.close()
+                    workers.append((process, parent))
+
+                source_dirs = []
+                for _, connection in workers:
+                    paths = self._receive_upload_phase(connection, "sources_ready")
+                    self.assertEqual({os.path.basename(path) for path in paths}, expected_names)
+                    directories = {os.path.dirname(path) for path in paths}
+                    self.assertEqual(len(directories), 1)
+                    source_dir = directories.pop()
+                    self.assertEqual(os.path.dirname(source_dir), temp_dir)
+                    self.assertTrue(all(os.path.isfile(path) for path in paths))
+                    source_dirs.append(source_dir)
+                self.assertEqual(len(set(source_dirs)), 2)
+                for _, connection in workers:
+                    connection.send(None)
+
+                staging_dirs = []
+                for _, connection in workers:
+                    manifest_path = self._receive_upload_phase(connection, "manifest_ready")
+                    self.assertTrue(os.path.isfile(manifest_path))
+                    staging_dirs.append(os.path.dirname(manifest_path))
+                self.assertEqual(len(set(source_dirs + staging_dirs)), 4)
+                for _, connection in workers:
+                    connection.send(None)
+
+                assembly_ids = set()
+                for marker, (process, connection) in zip(markers, workers):
+                    uploads = self._receive_upload_phase(connection, "complete")
+                    self._assert_uploaded_archives(uploads, marker, upload_option, len(expected_names))
+                    assembly_ids.add(uploads[0][0]["uuid"])
+                    process.join(10)
+                    self.assertEqual(process.exitcode, 0)
+                self.assertEqual(len(assembly_ids), 2)
+
+                self.assertEqual(
+                    {file.name: file.read_text() for file in Path(work_dir).iterdir()},
+                    dict.fromkeys(expected_names, "existing local file\n"),
+                )
+                self.assertEqual(os.listdir(temp_dir), [])
+            finally:
+                for process, connection in workers:
+                    if process.is_alive():
+                        process.terminate()
+                    process.join(10)
+                    connection.close()
+                    process.close()
+
+    def _receive_upload_phase(self, connection, expected_phase):
+        self.assertTrue(connection.poll(60), f"Worker timed out waiting for {expected_phase}")
+        phase, payload = connection.recv()
+        self.assertEqual(phase, expected_phase, payload)
+        return payload
+
+    def _assert_uploaded_archives(self, uploads, marker, upload_option, file_count):
+        expected_uploads = 1 if upload_option == "minio_upload" else file_count
+        self.assertEqual(len(uploads), expected_uploads)
+        first_manifest = uploads[0][0]
+        references = set(first_manifest["files"]) | set(first_manifest.get("resource_optimization_files", []))
+        self.assertEqual(len(references), file_count)
+        archived_names = set()
+        for manifest, csv_markers, key in uploads:
+            self.assertEqual(manifest, first_manifest)
+            self.assertEqual(manifest["cluster_id"], "parallel-test")
+            self.assertTrue(set(csv_markers) <= references)
+            self.assertTrue(archived_names.isdisjoint(csv_markers))
+            if upload_option == "minio_upload":
+                self.assertEqual(set(csv_markers), references)
+                self.assertEqual(key, f"{manifest['uuid'].replace('-', '')}.2024_01.tar.gz")
+            else:
+                self.assertEqual(len(csv_markers), 1)
+            for name, values in csv_markers.items():
+                self.assertTrue(name.startswith(manifest["uuid"]))
+                self.assertIn(len(values), (1, 2))
+                self.assertEqual(set(values), {marker})
+            archived_names.update(csv_markers)
+        self.assertEqual(archived_names, references)
 
     def test_ocp_create_report_with_local_dir_static_generation_multi_file(self):
         now = datetime.datetime.now().replace(microsecond=0, second=0, minute=0, hour=0)
