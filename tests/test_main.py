@@ -691,6 +691,177 @@ class MainDateTest(TestCase):
                     self.assertEqual(attributes.get("end_date"), str(expected.get(key).get("end_date")))
 
     @patch("nise.__main__.load_yaml")
+    def test_month_end_dates_from_yaml(self, mock_load):
+        """YAML end times take precedence over missing, default, or explicit CLI dates."""
+        start = datetime(2026, 10, 31, 8, tzinfo=UTC)
+        end = datetime(2026, 10, 31, 14, tzinfo=UTC)
+        cli_end_dates = (
+            None,
+            datetime(2026, 11, 30, 18, tzinfo=UTC),
+            datetime(2026, 10, 31, 7, tzinfo=UTC),
+            datetime(2026, 10, 31, 23, tzinfo=UTC),
+        )
+        for cli_end_date in cli_end_dates:
+            with self.subTest(cli_end_date=cli_end_date):
+                mock_load.return_value = {
+                    "generators": [{"OCPGenerator": {"start_date": start.isoformat(), "end_date": end.isoformat()}}]
+                }
+                options = {"provider": "ocp", "static_report_file": "tests/ocp_static_report.yml"}
+                if cli_end_date is not None:
+                    options["end_date"] = cli_end_date
+
+                _load_static_report_data(options)
+
+                self.assertEqual(options["start_date"], start)
+                self.assertEqual(options["end_date"], end)
+
+    @patch("nise.__main__.load_yaml")
+    def test_month_end_dates_from_cli(self, mock_load):
+        """Preserve CLI times for short months, leap years, and year boundaries."""
+        for year, month, day in ((2024, 2, 29), (2025, 2, 28), (2026, 4, 30), (2026, 10, 31), (2026, 12, 31)):
+            with self.subTest(year=year, month=month):
+                mock_load.return_value = {"generators": [{"OCPGenerator": {}}]}
+                start = datetime(year, month, day, 8)
+                end = datetime(year, month, day, 14, 30)
+                options = {
+                    "provider": "ocp",
+                    "static_report_file": "tests/ocp_static_report.yml",
+                    "start_date": start,
+                    "end_date": end,
+                }
+
+                _load_static_report_data(options)
+
+                self.assertEqual(options["start_date"], start.replace(tzinfo=UTC))
+                self.assertEqual(options["end_date"], end.replace(tzinfo=UTC))
+
+    @patch("nise.__main__.load_yaml")
+    def test_month_end_uses_latest_generator_date(self, mock_load):
+        """The outer boundary includes every generator, regardless of their order."""
+        mock_load.return_value = {
+            "generators": [
+                {"OCPGenerator": {"start_date": "2026-10-31T12:00:00", "end_date": "2026-10-31T14:00:00"}},
+                {"OCPGenerator": {"start_date": "2026-10-31T08:00:00", "end_date": "2026-10-31T10:00:00"}},
+            ]
+        }
+        options = {
+            "provider": "ocp",
+            "static_report_file": "tests/ocp_static_report.yml",
+            "end_date": datetime(2026, 10, 31, 9, tzinfo=UTC),
+        }
+
+        _load_static_report_data(options)
+
+        self.assertEqual(options["start_date"], datetime(2026, 10, 31, 8, tzinfo=UTC))
+        self.assertEqual(options["end_date"], datetime(2026, 10, 31, 14, tzinfo=UTC))
+
+    @patch("nise.__main__.load_yaml")
+    def test_non_month_end_dates_keep_month_boundary(self, mock_load):
+        """Ranges ending earlier in the month still use the last day's midnight."""
+        mock_load.return_value = {
+            "generators": [{"OCPGenerator": {"start_date": "2026-10-15T08:00:00", "end_date": "2026-10-16T14:00:00"}}]
+        }
+        options = {"provider": "ocp", "static_report_file": "tests/ocp_static_report.yml"}
+
+        _load_static_report_data(options)
+
+        self.assertEqual(options["end_date"], datetime(2026, 10, 31, tzinfo=UTC))
+
+    @patch("nise.__main__.load_yaml")
+    def test_azure_month_end_dates_use_adjusted_end_date(self, mock_load):
+        """Preserve the month-end time after Azure's extra day has been applied."""
+        mock_load.return_value = {
+            "generators": [{"VMGenerator": {"start_date": "2026-10-30T08:00:00", "end_date": "2026-10-30T14:00:00"}}]
+        }
+        options = {"provider": "azure", "static_report_file": "tests/azure_static_report.yml"}
+
+        _load_static_report_data(options)
+
+        self.assertEqual(options["end_date"], datetime(2026, 10, 31, 14, tzinfo=UTC))
+
+    @patch("nise.__main__.today", return_value=datetime(2026, 11, 30, 18, tzinfo=UTC))
+    @patch("nise.report._write_csv")
+    @patch("nise.__main__.load_yaml")
+    def test_run_ocp_with_month_end_dates(self, mock_load, mock_write, mock_today):
+        """Month-end defaults preserve today's hours and previous-month data."""
+        cases = (
+            (
+                "today",
+                (("2026-11-30T08:00:00", None),),
+                {"November": (datetime(2026, 11, 30, 8, tzinfo=UTC), 10)},
+            ),
+            (
+                "previous_month_last_day",
+                (("2026-10-31T08:00:00", "2026-10-31T14:00:00"),),
+                {"October": (datetime(2026, 10, 31, 8, tzinfo=UTC), 6)},
+            ),
+            (
+                "full_previous_month",
+                (("2026-10-01T00:00:00", "2026-10-31T23:59:59"),),
+                {"October": (datetime(2026, 10, 1, tzinfo=UTC), 31 * 24)},
+            ),
+            (
+                "range_spanning_months",
+                (("2026-10-01T00:00:00", None),),
+                {
+                    "October": (datetime(2026, 10, 1, tzinfo=UTC), 31 * 24),
+                    "November": (datetime(2026, 11, 1, tzinfo=UTC), 29 * 24 + 18),
+                },
+            ),
+            (
+                "previous_and_current_months",
+                (
+                    ("2026-10-31T00:00:00", "2026-10-31T23:59:59"),
+                    ("2026-11-30T08:00:00", None),
+                ),
+                {
+                    "October": (datetime(2026, 10, 31, tzinfo=UTC), 24),
+                    "November": (datetime(2026, 11, 30, 8, tzinfo=UTC), 10),
+                },
+            ),
+        )
+        for name, ranges, expected_months in cases:
+            with self.subTest(case=name):
+                static_data = {"generators": []}
+                for start, end in ranges:
+                    generator = load_yaml("tests/ocp_static_report.yml")["generators"][0]
+                    attributes = generator["OCPGenerator"]
+                    attributes["start_date"] = start
+                    attributes.pop("end_date")
+                    if end is not None:
+                        attributes["end_date"] = end
+                    static_data["generators"].append(generator)
+                mock_load.return_value = static_data
+                mock_write.reset_mock()
+                options = vars(
+                    create_parser().parse_args(
+                        [
+                            "report",
+                            "ocp",
+                            "--ocp-cluster-id",
+                            "month-end",
+                            "--static-report-file",
+                            "tests/ocp_static_report.yml",
+                            "-w",
+                        ]
+                    )
+                )
+
+                run("ocp", options)
+
+                pod_reports = {
+                    os.path.basename(call.args[0]).split("-")[0]: call.args[1]
+                    for call in mock_write.call_args_list
+                    if call.args[0].endswith("-ocp_pod_usage.csv")
+                }
+                self.assertEqual(pod_reports.keys(), expected_months.keys())
+                for month, (start, hours) in expected_months.items():
+                    expected_starts = {
+                        (start + timedelta(hours=hour)).strftime("%Y-%m-%d %H:%M:%S %z %Z") for hour in range(hours)
+                    }
+                    self.assertEqual({row["interval_start"] for row in pod_reports[month]}, expected_starts)
+
+    @patch("nise.__main__.load_yaml")
     def test_azure_dates(self, mock_load):
         """Test that select static-data-file dates return correct dates."""
         azure_gens = [
