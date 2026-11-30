@@ -942,7 +942,7 @@ def ocp_create_report(options):  # noqa: C901
         monthly_files = []
         monthly_ros_files = []
         # Isolate transient source CSVs from parallel runs sharing the cwd.
-        # When keeping monthly files (write_monthly) or not uploading, cwd holds the intended output.
+        # --write-monthly keeps shared cwd filenames; concurrent runs for the same cluster/month remain unsafe.
         if (insights_upload or minio_upload) and not write_monthly:
             ocp_file_dir_ctx = TemporaryDirectory(prefix="nise_ocp_")
             ocp_file_dir = ocp_file_dir_ctx.name

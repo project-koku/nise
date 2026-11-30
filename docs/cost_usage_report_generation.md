@@ -128,6 +128,14 @@ To upload report files to ingress service:
 
     nise report ocp -s 2020-06-03 --ocp-cluster-id test-001 --insights-upload  <url to ingress>
 
+Uploads through `--insights-upload` or `--minio-upload` without `--write-monthly`
+use private temporary files, so parallel runs do not share source CSVs or manifests.
+
+**Concurrency limitation:** The source CSV race with `--write-monthly` remains unfixed.
+It preserves the existing shared filenames in the current directory, so parallel runs
+for the same cluster and month can overwrite each other's CSVs and upload incorrect
+data. Use separate working directories for concurrent runs with `--write-monthly`.
+
 To move the generated data into a specific local directory:
 
     nise report ocp  -s 2020-06-03 --ocp-cluster-id test-001 --insights-upload  /local/path/dir
