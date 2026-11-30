@@ -1407,7 +1407,7 @@ class OCPReportTestCase(TestCase):
     def test_ocp_create_report_manifest_dates_span_all_generators(self):
         """Manifest start/end must be min/max across all generators, not just the last one."""
 
-        now = datetime.datetime.now().replace(microsecond=0, second=0, minute=0, hour=0)
+        now = datetime.datetime(2026, 1, 15, tzinfo=datetime.UTC)
         two_days_ago = now - datetime.timedelta(days=2)
         yesterday = now - datetime.timedelta(days=1)
         local_insights_upload = mkdtemp()
@@ -1460,7 +1460,6 @@ class OCPReportTestCase(TestCase):
             "insights_upload": local_insights_upload,
             "ocp_cluster_id": cluster_id,
             "static_report_data": static_ocp_data,
-            "write_monthly": True,
         }
         fix_dates(options, "ocp")
         with patch("nise.report.ocp_generate_manifest", wraps=real_ocp_generate_manifest) as mock_manifest:
@@ -1472,10 +1471,86 @@ class OCPReportTestCase(TestCase):
 
         # Generator 1 spans two_days_ago→now (wider), generator 2 spans yesterday→yesterday (narrower).
         # The manifest must cover the union: two_days_ago → now.
-        self.assertEqual(manifest_start.date(), two_days_ago.date())
-        self.assertEqual(manifest_end.date(), now.date())
+        self.assertEqual(manifest_start, two_days_ago)
+        self.assertEqual(manifest_end, now)
+        self.assertEqual(manifest_values["date"], manifest_values["start"])
 
         shutil.rmtree(local_insights_upload)
+
+    def test_ocp_create_report_skips_months_without_generators(self):
+        """Months without overlapping generators must not emit files or manifests."""
+        january = ("2026-01-30", "2026-01-31")
+        march = ("2026-03-02", "2026-03-03")
+        april = ("2026-04-02", "2026-04-03")
+        cases = (
+            ("empty_first_month", [march], [march]),
+            ("empty_middle_month", [january, march], [january, march]),
+            ("all_months_empty", [april], []),
+        )
+        for name, generator_dates, expected_dates in cases:
+            with self.subTest(name=name), TemporaryDirectory() as local_insights_upload:
+                static_ocp_data = {
+                    "generators": [
+                        {
+                            "OCPGenerator": {
+                                "start_date": start,
+                                "end_date": end,
+                                "nodes": [
+                                    {
+                                        "node": None,
+                                        "node_name": f"node{index}",
+                                        "cpu_cores": 2,
+                                        "memory_gig": 4,
+                                        "namespaces": {
+                                            f"ns{index}": {
+                                                "pods": [
+                                                    {
+                                                        "pod": None,
+                                                        "pod_name": f"pod{index}",
+                                                        "cpu_request": 1,
+                                                        "mem_request_gig": 1,
+                                                        "cpu_limit": 1,
+                                                        "mem_limit_gig": 1,
+                                                    }
+                                                ]
+                                            }
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                        for index, (start, end) in enumerate(generator_dates)
+                    ]
+                }
+                options = {
+                    "start_date": datetime.datetime(2026, 1, 29, tzinfo=datetime.UTC),
+                    "end_date": datetime.datetime(2026, 3, 4, tzinfo=datetime.UTC),
+                    "insights_upload": local_insights_upload,
+                    "ocp_cluster_id": "11112222",
+                    "static_report_data": static_ocp_data,
+                }
+                with (
+                    patch("nise.report.ocp_generate_manifest", wraps=real_ocp_generate_manifest) as mock_manifest,
+                    patch("nise.report._write_csv", wraps=_write_csv) as mock_write_csv,
+                ):
+                    ocp_create_report(options)
+
+                actual_ranges = [
+                    (
+                        datetime.datetime.fromisoformat(call.args[0]["start"]),
+                        datetime.datetime.fromisoformat(call.args[0]["end"]),
+                    )
+                    for call in mock_manifest.call_args_list
+                ]
+                expected_ranges = [
+                    (
+                        datetime.datetime.fromisoformat(start).replace(tzinfo=datetime.UTC),
+                        datetime.datetime.fromisoformat(end).replace(tzinfo=datetime.UTC),
+                    )
+                    for start, end in expected_dates
+                ]
+                self.assertEqual(actual_ranges, expected_ranges)
+                self.assertEqual(mock_write_csv.call_count, len(expected_dates) * len(COST_OCP_REPORT_TYPE_TO_COLS))
 
     @patch.dict(os.environ, {"INSIGHTS_USER": "12345", "INSIGHTS_PASSWORD": "54321"})
     @patch("nise.report.requests.post")

@@ -941,8 +941,8 @@ def ocp_create_report(options):  # noqa: C901
 
         monthly_files = []
         monthly_ros_files = []
-        manifest_start_date = month.get("end")
-        manifest_end_date = month.get("start")
+        manifest_start_date = None
+        manifest_end_date = None
         for generator in generators:
             generator_cls = generator.get("generator")
             attributes = generator.get("attributes")
@@ -957,9 +957,9 @@ def ocp_create_report(options):  # noqa: C901
 
                 gen_start_date, gen_end_date = _create_generator_dates_from_yaml(attributes, month)
 
-            if gen_start_date < manifest_start_date:
+            if manifest_start_date is None or gen_start_date < manifest_start_date:
                 manifest_start_date = gen_start_date
-            if gen_end_date > manifest_end_date:
+            if manifest_end_date is None or gen_end_date > manifest_end_date:
                 manifest_end_date = gen_end_date
 
             gen = generator_cls(
@@ -981,6 +981,10 @@ def ocp_create_report(options):  # noqa: C901
                         )
                         monthly_files.append(month_output_file)
                         data[report_type].clear()
+
+        # No generators overlap this month; do not emit files or a manifest.
+        if manifest_start_date is None:
+            continue
 
         for report_type in gen.ocp_report_generation.keys():
             if file_numbers[report_type] != 0:
