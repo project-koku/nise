@@ -654,7 +654,6 @@ def _load_static_report_data(options):
             start_date = get_start_date(attributes, options)
             generated_start_date = calculate_start_date(start_date)
             start_dates.append(generated_start_date)
-
             end_date = attributes.get("end_date", options.get("end_date"))
             generated_end_date = today()
             if end_date and (
@@ -680,12 +679,18 @@ def _load_static_report_data(options):
     options["start_date"] = min(start_dates)
     latest_date = max(end_dates)
     last_day_of_month = calendar.monthrange(year=latest_date.year, month=latest_date.month)[1]
-    options["end_date"] = latest_date.replace(day=last_day_of_month, hour=0, minute=0)
+
+    # Preserve the latest resolved end time on the last day of the month so
+    # partial-day generators are not skipped. YAML dates can override CLI dates.
+    if latest_date.day == last_day_of_month:
+        options["end_date"] = latest_date
+    else:
+        options["end_date"] = latest_date.replace(day=last_day_of_month, hour=0, minute=0)
+
     options["static_report_data"] = static_report_data
 
     if options.get("provider") == "aws" and aws_tags:
         options["aws_tags"] = aws_tags
-
     return True
 
 
