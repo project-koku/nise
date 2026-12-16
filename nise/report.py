@@ -101,14 +101,14 @@ from nise.util import LOG
 
 def create_temporary_copy(path, temp_file_name, temp_dir_name="None"):
     """Create temporary copy of a file."""
-    temp_dir = gettempdir()
-    if temp_dir_name:
-        new_dir = os.path.join(temp_dir, temp_dir_name)
-        if not os.path.exists(new_dir):
-            os.mkdir(new_dir)
-        temp_path = os.path.join(new_dir, temp_file_name)
+    if temp_dir_name and os.path.isabs(temp_dir_name):
+        new_dir = temp_dir_name
+    elif temp_dir_name:
+        new_dir = os.path.join(gettempdir(), temp_dir_name)
     else:
-        temp_path = os.path.join(temp_dir, temp_file_name)
+        new_dir = gettempdir()
+    os.makedirs(new_dir, exist_ok=True)  # covers both named branches; no-op for gettempdir()
+    temp_path = os.path.join(new_dir, temp_file_name)
     shutil.copy2(path, temp_path)
     return temp_path
 
@@ -914,7 +914,7 @@ OCP_REPORT_TYPE_FILE_PREFIX = {
 }
 
 
-def write_ocp_file(file_number, cluster_id, month_name, year, report_type, data):
+def write_ocp_file(file_number, cluster_id, month_name, year, report_type, data, output_dir):
     """Write OCP data to a file with unified standard naming format."""
     # Standard filename format for all report types
     if file_number != 0:
@@ -922,7 +922,7 @@ def write_ocp_file(file_number, cluster_id, month_name, year, report_type, data)
     else:
         file_name = f"{month_name}-{year}-{cluster_id}-{report_type}"
 
-    full_file_name = f"{os.getcwd()}/{file_name}.csv"
+    full_file_name = f"{output_dir}/{file_name}.csv"
     _write_csv(full_file_name, data, OCP_REPORT_TYPE_TO_COLS[report_type])
     return full_file_name
 
@@ -984,7 +984,7 @@ def _ocp_default_cr_status():
     }
 
 
-def _ocp_build_payload_file_map(file_infos, assembly_id, legacy_payload):
+def _ocp_build_payload_file_map(file_infos, assembly_id, legacy_payload, staging_dir):
     """Create temporary payload CSV copies with packaging filenames."""
     temp_cost_files = {}
     temp_ros_files = {}
@@ -997,7 +997,7 @@ def _ocp_build_payload_file_map(file_infos, assembly_id, legacy_payload):
             temp_filename = _ocp_payload_csv_name(
                 assembly_id, report_type, year_month, file_info["part_number"], file_index
             )
-        temp_path = create_temporary_copy(file_info["path"], temp_filename, "payload")
+        temp_path = create_temporary_copy(file_info["path"], temp_filename, staging_dir)
         if _ocp_is_ros_report(report_type):
             temp_ros_files[temp_filename] = temp_path
         else:
@@ -1014,6 +1014,7 @@ def _ocp_upload_payloads(  # noqa: C901
     manifest_end,
     need_split,
     legacy_payload,
+    staging_dir,
 ):
     """Package and upload OCP payload archives for Insights or Minio."""
     insights_upload = options.get("insights_upload")
@@ -1038,7 +1039,7 @@ def _ocp_upload_payloads(  # noqa: C901
 
     manifest_data = ocp_generate_manifest(manifest_values)
     temp_manifest = _write_manifest(manifest_data)
-    temp_manifest_name = create_temporary_copy(temp_manifest, "manifest.json", "payload")
+    temp_manifest_name = create_temporary_copy(temp_manifest, "manifest.json", staging_dir)
     report_files = list(temp_cost_files.values()) + list(temp_ros_files.values())
 
     # Legacy Insights: always one CSV per archive.
@@ -1056,7 +1057,6 @@ def _ocp_upload_payloads(  # noqa: C901
             temp_usage_zip = _tar_gzip_report_files(report_files + [temp_manifest_name])
             ocp_route_file(insights_upload, temp_usage_zip)
             os.remove(temp_usage_zip)
-        os.remove(temp_manifest_name)
     else:
         if need_split and not legacy_payload:
             for idx, temp_usage_file in enumerate(report_files):
@@ -1066,16 +1066,13 @@ def _ocp_upload_payloads(  # noqa: C901
                 )
                 ocp_route_file_minio(minio_upload, temp_usage_zip, payload_key)
                 os.remove(temp_usage_zip)
-            os.remove(temp_manifest_name)
         else:
             report_files_with_manifest = report_files + [temp_manifest_name]
             temp_usage_zip = _tar_gzip_report_files(report_files_with_manifest)
             payload_key = f"{options.get('payload_name') or assembly_id.hex}.{manifest_start.strftime('%Y_%m')}.tar.gz"
             ocp_route_file_minio(minio_upload, temp_usage_zip, payload_key)
             os.remove(temp_usage_zip)
-            report_files = report_files_with_manifest
 
-    _remove_files(report_files)
     os.remove(temp_manifest)
 
 
@@ -1086,17 +1083,21 @@ def _ocp_package_and_upload(options, cost_files, ros_files, assembly_id, manifes
     if not file_infos:
         return
 
-    temp_cost_files, temp_ros_files = _ocp_build_payload_file_map(file_infos, assembly_id, legacy_payload)
-    _ocp_upload_payloads(
-        options,
-        assembly_id,
-        temp_cost_files,
-        temp_ros_files,
-        manifest_start,
-        manifest_end,
-        need_split,
-        legacy_payload,
-    )
+    with TemporaryDirectory(prefix="nise_ocp_") as staging_dir:
+        temp_cost_files, temp_ros_files = _ocp_build_payload_file_map(
+            file_infos, assembly_id, legacy_payload, staging_dir
+        )
+        _ocp_upload_payloads(
+            options,
+            assembly_id,
+            temp_cost_files,
+            temp_ros_files,
+            manifest_start,
+            manifest_end,
+            need_split,
+            legacy_payload,
+            staging_dir,
+        )
 
 
 def ocp_create_report(options):  # noqa: C901
@@ -1128,6 +1129,7 @@ def ocp_create_report(options):  # noqa: C901
     multi_month_end = None
     multi_month_assembly_id = uuid4() if multi_month_archive and should_upload else None
     deferred_cleanup_files = []
+    deferred_temp_dirs = []
 
     for month in months:
         if ros_only:
@@ -1145,9 +1147,17 @@ def ocp_create_report(options):  # noqa: C901
         monthly_ros_files = []
         cost_file_infos = []
         ros_file_infos = []
-        gen_start_date = month.get("start")
-        gen_end_date = month.get("end")
         gen = None
+        manifest_start_date = None
+        manifest_end_date = None
+        # Isolate transient source CSVs from parallel runs sharing the cwd.
+        # --write-monthly keeps shared cwd filenames; concurrent runs for the same cluster/month remain unsafe.
+        if should_upload and not write_monthly:
+            ocp_file_dir_ctx = TemporaryDirectory(prefix="nise_ocp_")
+            ocp_file_dir = ocp_file_dir_ctx.name
+        else:
+            ocp_file_dir_ctx = None
+            ocp_file_dir = os.getcwd()
 
         def _record_written_file(report_type, part_number, output_path):
             file_info = {
@@ -1177,6 +1187,11 @@ def ocp_create_report(options):  # noqa: C901
 
                 gen_start_date, gen_end_date = _create_generator_dates_from_yaml(attributes, month)
 
+            if manifest_start_date is None or gen_start_date < manifest_start_date:
+                manifest_start_date = gen_start_date
+            if manifest_end_date is None or gen_end_date > manifest_end_date:
+                manifest_end_date = gen_end_date
+
             gen = generator_cls(
                 gen_start_date, gen_end_date, attributes, ros_ocp_info, constant_values_ros_ocp, ros_only
             )
@@ -1193,11 +1208,15 @@ def ocp_create_report(options):  # noqa: C901
                             gen_start_date.year,
                             report_type,
                             data[report_type],
+                            ocp_file_dir,
                         )
                         _record_written_file(report_type, file_numbers[report_type], month_output_file)
                         data[report_type].clear()
 
-        if gen is None:
+        # No generators overlap this month; do not emit files or a manifest.
+        if manifest_start_date is None:
+            if ocp_file_dir_ctx is not None:
+                ocp_file_dir_ctx.cleanup()
             continue
 
         for report_type in gen.ocp_report_generation.keys():
@@ -1211,6 +1230,7 @@ def ocp_create_report(options):  # noqa: C901
                 gen_start_date.year,
                 report_type,
                 data[report_type],
+                ocp_file_dir,
             )
             _record_written_file(report_type, file_numbers[report_type], month_output_file)
 
@@ -1222,17 +1242,19 @@ def ocp_create_report(options):  # noqa: C901
                 accumulated_ros_files.extend(ros_file_infos)
                 accumulated_need_split = accumulated_need_split or month_need_split
                 multi_month_start = (
-                    gen_start_date if multi_month_start is None else min(multi_month_start, gen_start_date)
+                    manifest_start_date if multi_month_start is None else min(multi_month_start, manifest_start_date)
                 )
-                multi_month_end = gen_end_date if multi_month_end is None else max(multi_month_end, gen_end_date)
+                multi_month_end = (
+                    manifest_end_date if multi_month_end is None else max(multi_month_end, manifest_end_date)
+                )
             else:
                 _ocp_package_and_upload(
                     options,
                     cost_file_infos,
                     ros_file_infos,
                     uuid4(),
-                    gen_start_date,
-                    gen_end_date,
+                    manifest_start_date,
+                    manifest_end_date,
                     month_need_split,
                 )
 
@@ -1241,10 +1263,16 @@ def ocp_create_report(options):  # noqa: C901
                 # Keep files until the multi-month package is built.
                 deferred_cleanup_files.extend(monthly_files)
                 deferred_cleanup_files.extend(monthly_ros_files)
+                if ocp_file_dir_ctx is not None:
+                    deferred_temp_dirs.append(ocp_file_dir_ctx)
             else:
                 LOG.info("Cleaning up local directory")
                 _remove_files(monthly_files)
                 _remove_files(monthly_ros_files)
+                if ocp_file_dir_ctx is not None:
+                    ocp_file_dir_ctx.cleanup()
+        elif ocp_file_dir_ctx is not None:
+            ocp_file_dir_ctx.cleanup()
 
     if should_upload and multi_month_archive:
         _ocp_package_and_upload(
@@ -1259,6 +1287,8 @@ def ocp_create_report(options):  # noqa: C901
         if deferred_cleanup_files:
             LOG.info("Cleaning up local directory")
             _remove_files(deferred_cleanup_files)
+        for temp_dir_ctx in deferred_temp_dirs:
+            temp_dir_ctx.cleanup()
 
 
 def write_gcp_file(start_date, end_date, data, options):
