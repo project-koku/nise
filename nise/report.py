@@ -36,7 +36,6 @@ from tempfile import gettempdir
 from tempfile import NamedTemporaryFile
 from tempfile import TemporaryDirectory
 from uuid import uuid4
-import logging
 
 import boto3
 import requests
@@ -82,8 +81,14 @@ from nise.generators.gcp import ProjectGenerator
 from nise.generators.ocp import OCP_REPORT_TYPE_TO_COLS
 from nise.generators.ocp import COST_OCP_REPORT_TYPE_TO_COLS
 from nise.generators.ocp import ROS_OCP_REPORT_TYPE_TO_COLS
+from nise.generators.ocp import OCP_GPU_USAGE
+from nise.generators.ocp import OCP_NAMESPACE_LABEL
+from nise.generators.ocp import OCP_NODE_LABEL
+from nise.generators.ocp import OCP_POD_USAGE
 from nise.generators.ocp import OCP_ROS_USAGE
 from nise.generators.ocp import OCP_ROS_NAMESPACE_USAGE
+from nise.generators.ocp import OCP_STORAGE_USAGE
+from nise.generators.ocp import OCP_VM_USAGE
 from nise.generators.ocp import OCPGenerator
 from nise.manifest import aws_generate_manifest
 from nise.manifest import ocp_generate_manifest
@@ -896,6 +901,19 @@ def azure_create_report(options):  # noqa: C901
             _remove_files(monthly_files)
 
 
+# Operator collector filename prefixes used inside packaged payloads.
+OCP_REPORT_TYPE_FILE_PREFIX = {
+    OCP_POD_USAGE: "cm-openshift-pod-usage-",
+    OCP_STORAGE_USAGE: "cm-openshift-storage-usage-",
+    OCP_NODE_LABEL: "cm-openshift-node-usage-",
+    OCP_NAMESPACE_LABEL: "cm-openshift-namespace-usage-",
+    OCP_VM_USAGE: "cm-openshift-vm-usage-",
+    OCP_GPU_USAGE: "cm-openshift-nvidia-gpu-usage-",
+    OCP_ROS_USAGE: "ros-openshift-container-",
+    OCP_ROS_NAMESPACE_USAGE: "ros-openshift-namespace-",
+}
+
+
 def write_ocp_file(file_number, cluster_id, month_name, year, report_type, data):
     """Write OCP data to a file with unified standard naming format."""
     # Standard filename format for all report types
@@ -909,6 +927,178 @@ def write_ocp_file(file_number, cluster_id, month_name, year, report_type, data)
     return full_file_name
 
 
+def _ocp_is_ros_report(report_type):
+    """Return True when the report type is a ROS report."""
+    return report_type in (OCP_ROS_USAGE, OCP_ROS_NAMESPACE_USAGE)
+
+
+def _ocp_payload_csv_name(assembly_id, report_type, year_month, part_number, file_index):
+    """Build an operator-like CSV name for a packaged OCP payload."""
+    prefix = OCP_REPORT_TYPE_FILE_PREFIX[report_type]
+    base = f"{assembly_id}-{prefix}{year_month}"
+    if part_number:
+        base = f"{base}{part_number}"
+    return f"{base}.{file_index}.csv"
+
+
+def _ocp_legacy_payload_csv_name(assembly_id, report_type, year_month, file_index):
+    """Build a legacy Insights CSV name used before operator-like packaging."""
+    if report_type == OCP_ROS_NAMESPACE_USAGE:
+        return f"{assembly_id}-ros-openshift-namespace-{year_month}.{file_index}.csv"
+    return f"{assembly_id}_openshift_report.{file_index}.csv"
+
+
+def _ocp_default_cr_status():
+    """Return a default MetricsConfig-like cr_status for OCP manifests."""
+    return {
+        "clusterID": "4e009161-4f40-42c8-877c-3e59f6baea3d",
+        "clusterVersion": "stable-4.6",
+        "api_url": "https://console.redhat.com",
+        "authentication": {"type": "token"},
+        "packaging": {"max_reports_to_store": 30, "max_size_MB": 100},
+        "upload": {
+            "ingress_path": "/api/ingress/v1/upload",
+            "upload": "True",
+            "upload_wait": 27,
+            "upload_cycle": 360,
+        },
+        "operator_commit": __version__,
+        "prometheus": {
+            "prometheus_configured": "True",
+            "prometheus_connected": "True",
+            "last_query_start_time": "2021-07-28T12:22:37Z",
+            "last_query_success_time": "2021-07-28T12:22:37Z",
+            "service_address": "https://thanos-querier.openshift-monitoring.svc:9091",
+        },
+        "reports": {
+            "report_month": "07",
+            "last_hour_queried": "2021-07-28 11:00:00 - 2021-07-28 11:59:59",
+            "data_collected": "True",
+        },
+        "source": {
+            "sources_path": "/api/sources/v1.0/",
+            "name": "INSERT-SOURCE-NAME",
+            "create_source": "False",
+            "check_cycle": 1440,
+        },
+    }
+
+
+def _ocp_build_payload_file_map(file_infos, assembly_id, legacy_payload):
+    """Create temporary payload CSV copies with packaging filenames."""
+    temp_cost_files = {}
+    temp_ros_files = {}
+    for file_index, file_info in enumerate(file_infos):
+        report_type = file_info["report_type"]
+        year_month = file_info["year_month"]
+        if legacy_payload:
+            temp_filename = _ocp_legacy_payload_csv_name(assembly_id, report_type, year_month, file_index)
+        else:
+            temp_filename = _ocp_payload_csv_name(
+                assembly_id, report_type, year_month, file_info["part_number"], file_index
+            )
+        temp_path = create_temporary_copy(file_info["path"], temp_filename, "payload")
+        if _ocp_is_ros_report(report_type):
+            temp_ros_files[temp_filename] = temp_path
+        else:
+            temp_cost_files[temp_filename] = temp_path
+    return temp_cost_files, temp_ros_files
+
+
+def _ocp_upload_payloads(  # noqa: C901
+    options,
+    assembly_id,
+    temp_cost_files,
+    temp_ros_files,
+    manifest_start,
+    manifest_end,
+    need_split,
+    legacy_payload,
+):
+    """Package and upload OCP payload archives for Insights or Minio."""
+    insights_upload = options.get("insights_upload")
+    minio_upload = options.get("minio_upload")
+    cluster_id = options.get("ocp_cluster_id")
+
+    manifest_values = {
+        "cluster_id": str(cluster_id),
+        "uuid": str(assembly_id),
+        "date": manifest_start.isoformat(timespec="microseconds"),
+        "files": list(temp_cost_files),
+        "start": manifest_start.isoformat(timespec="microseconds"),
+        "end": manifest_end.isoformat(timespec="microseconds"),
+        "version": __version__,
+        "certified": False,
+        "cr_status": _ocp_default_cr_status(),
+    }
+    if temp_ros_files:
+        manifest_values["resource_optimization_files"] = list(temp_ros_files)
+    if options.get("daily_reports"):
+        manifest_values["daily_reports"] = True
+
+    manifest_data = ocp_generate_manifest(manifest_values)
+    temp_manifest = _write_manifest(manifest_data)
+    temp_manifest_name = create_temporary_copy(temp_manifest, "manifest.json", "payload")
+    report_files = list(temp_cost_files.values()) + list(temp_ros_files.values())
+
+    # Legacy Insights: always one CSV per archive.
+    # Bundled: one archive for all CSVs unless row-limit splitting requires
+    # operator-like sibling payloads (one CSV per archive, shared manifest).
+    upload_individually = bool(insights_upload) and (legacy_payload or need_split)
+
+    if insights_upload:
+        if upload_individually:
+            for temp_usage_file in report_files:
+                temp_usage_zip = _tar_gzip_report_files([temp_usage_file, temp_manifest_name])
+                ocp_route_file(insights_upload, temp_usage_zip)
+                os.remove(temp_usage_zip)
+        else:
+            temp_usage_zip = _tar_gzip_report_files(report_files + [temp_manifest_name])
+            ocp_route_file(insights_upload, temp_usage_zip)
+            os.remove(temp_usage_zip)
+        os.remove(temp_manifest_name)
+    else:
+        if need_split and not legacy_payload:
+            for idx, temp_usage_file in enumerate(report_files):
+                temp_usage_zip = _tar_gzip_report_files([temp_usage_file, temp_manifest_name])
+                payload_key = (
+                    f"{options.get('payload_name') or assembly_id.hex}.{manifest_start.strftime('%Y_%m')}-{idx}.tar.gz"
+                )
+                ocp_route_file_minio(minio_upload, temp_usage_zip, payload_key)
+                os.remove(temp_usage_zip)
+            os.remove(temp_manifest_name)
+        else:
+            report_files_with_manifest = report_files + [temp_manifest_name]
+            temp_usage_zip = _tar_gzip_report_files(report_files_with_manifest)
+            payload_key = f"{options.get('payload_name') or assembly_id.hex}.{manifest_start.strftime('%Y_%m')}.tar.gz"
+            ocp_route_file_minio(minio_upload, temp_usage_zip, payload_key)
+            os.remove(temp_usage_zip)
+            report_files = report_files_with_manifest
+
+    _remove_files(report_files)
+    os.remove(temp_manifest)
+
+
+def _ocp_package_and_upload(options, cost_files, ros_files, assembly_id, manifest_start, manifest_end, need_split):
+    """Build payload filenames, then package and upload OCP reports."""
+    legacy_payload = options.get("legacy_ocp_payload", False)
+    file_infos = list(cost_files) + list(ros_files)
+    if not file_infos:
+        return
+
+    temp_cost_files, temp_ros_files = _ocp_build_payload_file_map(file_infos, assembly_id, legacy_payload)
+    _ocp_upload_payloads(
+        options,
+        assembly_id,
+        temp_cost_files,
+        temp_ros_files,
+        manifest_start,
+        manifest_end,
+        need_split,
+        legacy_payload,
+    )
+
+
 def ocp_create_report(options):  # noqa: C901
     """Create a usage report file."""
     start_date = options.get("start_date")
@@ -918,6 +1108,7 @@ def ocp_create_report(options):  # noqa: C901
     ros_ocp_info = options.get("ros_ocp_info")
     constant_values_ros_ocp = options.get("constant_values_ros_ocp")
     ros_only = options.get("ros_only")
+    multi_month_archive = options.get("ocp_multi_month_archive", False)
 
     if static_report_data:
         generators = _get_generators(static_report_data.get("generators"))
@@ -928,6 +1119,16 @@ def ocp_create_report(options):  # noqa: C901
     insights_upload = options.get("insights_upload")
     minio_upload = options.get("minio_upload")
     write_monthly = options.get("write_monthly", False)
+    should_upload = bool(insights_upload or minio_upload)
+
+    accumulated_cost_files = []
+    accumulated_ros_files = []
+    accumulated_need_split = False
+    multi_month_start = None
+    multi_month_end = None
+    multi_month_assembly_id = uuid4() if multi_month_archive and should_upload else None
+    deferred_cleanup_files = []
+
     for month in months:
         if ros_only:
             report_types = ROS_OCP_REPORT_TYPE_TO_COLS
@@ -938,9 +1139,30 @@ def ocp_create_report(options):  # noqa: C901
 
         data = {rt: [] for rt in report_types}
         file_numbers = {rt: 0 for rt in report_types}
+        year_month = month.get("start").strftime("%Y%m")
 
         monthly_files = []
         monthly_ros_files = []
+        cost_file_infos = []
+        ros_file_infos = []
+        gen_start_date = month.get("start")
+        gen_end_date = month.get("end")
+        gen = None
+
+        def _record_written_file(report_type, part_number, output_path):
+            file_info = {
+                "path": output_path,
+                "report_type": report_type,
+                "part_number": part_number,
+                "year_month": year_month,
+            }
+            if _ocp_is_ros_report(report_type):
+                monthly_ros_files.append(output_path)
+                ros_file_infos.append(file_info)
+            else:
+                monthly_files.append(output_path)
+                cost_file_infos.append(file_info)
+
         for generator in generators:
             generator_cls = generator.get("generator")
             attributes = generator.get("attributes")
@@ -972,8 +1194,11 @@ def ocp_create_report(options):  # noqa: C901
                             report_type,
                             data[report_type],
                         )
-                        monthly_files.append(month_output_file)
+                        _record_written_file(report_type, file_numbers[report_type], month_output_file)
                         data[report_type].clear()
+
+        if gen is None:
+            continue
 
         for report_type in gen.ocp_report_generation.keys():
             if file_numbers[report_type] != 0:
@@ -987,132 +1212,53 @@ def ocp_create_report(options):  # noqa: C901
                 report_type,
                 data[report_type],
             )
-            if report_type in (OCP_ROS_USAGE, OCP_ROS_NAMESPACE_USAGE):
-                monthly_ros_files.append(month_output_file)
+            _record_written_file(report_type, file_numbers[report_type], month_output_file)
+
+        month_need_split = any(part_number > 0 for part_number in file_numbers.values())
+
+        if should_upload:
+            if multi_month_archive:
+                accumulated_cost_files.extend(cost_file_infos)
+                accumulated_ros_files.extend(ros_file_infos)
+                accumulated_need_split = accumulated_need_split or month_need_split
+                multi_month_start = (
+                    gen_start_date if multi_month_start is None else min(multi_month_start, gen_start_date)
+                )
+                multi_month_end = gen_end_date if multi_month_end is None else max(multi_month_end, gen_end_date)
             else:
-                monthly_files.append(month_output_file)
-
-        if insights_upload or minio_upload:
-            # Generate manifest for all files
-            ocp_assembly_id = uuid4()
-            report_datetime = gen_start_date
-            temp_files = {}
-            temp_ros_files = {}
-            for num_file in range(len(monthly_files)):
-                temp_filename = f"{ocp_assembly_id}_openshift_report.{num_file}.csv"
-                temp_files[temp_filename] = create_temporary_copy(monthly_files[num_file], temp_filename, "payload")
-
-            # Continue numbering from where regular files left off
-            total_file_count = len(monthly_files)
-            for num_file in range(len(monthly_ros_files)):
-                original_file = monthly_ros_files[num_file]
-                current_file_number = total_file_count + num_file
-
-                # Check if this is a namespace file (contains 'ocp_ros_namespace_usage')
-                if "ocp_ros_namespace_usage" in original_file:
-                    basename = os.path.basename(original_file)
-                    parts = basename.split("-")
-                    if len(parts) >= 2:
-                        month_name = parts[0]
-                        year = parts[1]
-                        try:
-                            month_num = datetime.strptime(month_name, "%B").month
-                            yearmonth_part = f"{year}{month_num:02d}"
-                        except ValueError:
-                            logging.warning(
-                                f"Filename format issue: could not parse month '{month_name}' in '{basename}'. "
-                                f"Falling back to current month/year."
-                            )
-                            yearmonth_part = f"{year}{datetime.now().month:02d}"
-                    else:
-                        yearmonth_part = f"{datetime.now().year}{datetime.now().month:02d}"
-                    temp_filename = (
-                        f"{ocp_assembly_id}-ros-openshift-namespace-{yearmonth_part}.{current_file_number}.csv"
-                    )
-                else:
-                    temp_filename = f"{ocp_assembly_id}_openshift_report.{current_file_number}.csv"
-                temp_ros_files[temp_filename] = create_temporary_copy(
-                    monthly_ros_files[num_file], temp_filename, "payload"
+                _ocp_package_and_upload(
+                    options,
+                    cost_file_infos,
+                    ros_file_infos,
+                    uuid4(),
+                    gen_start_date,
+                    gen_end_date,
+                    month_need_split,
                 )
 
-            manifest_file_names = list(temp_files)
-            manifest_ros_data = list(temp_ros_files) if temp_ros_files else None
-            cr_status = {
-                "clusterID": "4e009161-4f40-42c8-877c-3e59f6baea3d",
-                "clusterVersion": "stable-4.6",
-                "api_url": "https://console.redhat.com",
-                "authentication": {"type": "token"},
-                "packaging": {"max_reports_to_store": 30, "max_size_MB": 100},
-                "upload": {
-                    "ingress_path": "/api/ingress/v1/upload",
-                    "upload": "True",
-                    "upload_wait": 27,
-                    "upload_cycle": 360,
-                },
-                "operator_commit": __version__,
-                "prometheus": {
-                    "prometheus_configured": "True",
-                    "prometheus_connected": "True",
-                    "last_query_start_time": "2021-07-28T12:22:37Z",
-                    "last_query_success_time": "2021-07-28T12:22:37Z",
-                    "service_address": "https://thanos-querier.openshift-monitoring.svc:9091",
-                },
-                "reports": {
-                    "report_month": "07",
-                    "last_hour_queried": "2021-07-28 11:00:00 - 2021-07-28 11:59:59",
-                    "data_collected": "True",
-                },
-                "source": {
-                    "sources_path": "/api/sources/v1.0/",
-                    "name": "INSERT-SOURCE-NAME",
-                    "create_source": "False",
-                    "check_cycle": 1440,
-                },
-            }
-            manifest_values = {
-                "cluster_id": str(cluster_id),
-                "uuid": str(ocp_assembly_id),
-                "date": report_datetime.isoformat(timespec="microseconds"),
-                "files": manifest_file_names,
-                "start": gen_start_date.isoformat(timespec="microseconds"),
-                "end": gen_end_date.isoformat(timespec="microseconds"),
-                "version": __version__,
-                "certified": False,
-                "cr_status": cr_status,
-            }
-            if manifest_ros_data:
-                manifest_values["resource_optimization_files"] = manifest_ros_data
-            if options.get("daily_reports"):
-                manifest_values["daily_reports"] = True
-
-            manifest_data = ocp_generate_manifest(manifest_values)
-            temp_manifest = _write_manifest(manifest_data)
-            temp_manifest_name = create_temporary_copy(temp_manifest, "manifest.json", "payload")
-
-            # Tarball and upload files individually for insights upload:
-            if insights_upload:
-                report_files = list(temp_files.values()) + list(temp_ros_files.values())
-                for temp_usage_file in report_files:
-                    files_to_zip = [temp_usage_file, temp_manifest_name]
-                    temp_usage_zip = _tar_gzip_report_files(files_to_zip)
-                    ocp_route_file(insights_upload, temp_usage_zip)
-                    os.remove(temp_usage_zip)
-                os.remove(temp_manifest_name)
-            else:
-                report_files = list(temp_files.values()) + list(temp_ros_files.values()) + [temp_manifest_name]
-                temp_usage_zip = _tar_gzip_report_files(report_files)
-                payload_key = (
-                    f"{options.get('payload_name') or ocp_assembly_id.hex}.{gen_start_date.strftime('%Y_%m')}.tar.gz"
-                )
-                ocp_route_file_minio(minio_upload, temp_usage_zip, payload_key)
-                os.remove(temp_usage_zip)
-
-            _remove_files(report_files)
-            os.remove(temp_manifest)
         if not write_monthly:
+            if multi_month_archive and should_upload:
+                # Keep files until the multi-month package is built.
+                deferred_cleanup_files.extend(monthly_files)
+                deferred_cleanup_files.extend(monthly_ros_files)
+            else:
+                LOG.info("Cleaning up local directory")
+                _remove_files(monthly_files)
+                _remove_files(monthly_ros_files)
+
+    if should_upload and multi_month_archive:
+        _ocp_package_and_upload(
+            options,
+            accumulated_cost_files,
+            accumulated_ros_files,
+            multi_month_assembly_id,
+            multi_month_start or start_date,
+            multi_month_end or end_date,
+            accumulated_need_split,
+        )
+        if deferred_cleanup_files:
             LOG.info("Cleaning up local directory")
-            _remove_files(monthly_files)
-            _remove_files(monthly_ros_files)
+            _remove_files(deferred_cleanup_files)
 
 
 def write_gcp_file(start_date, end_date, data, options):

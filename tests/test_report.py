@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import tarfile
 from tempfile import mkdtemp
 from tempfile import NamedTemporaryFile
 from tempfile import TemporaryDirectory
@@ -61,6 +62,7 @@ from nise.report import azure_create_report
 from nise.report import default_currency
 from nise.report import gcp_create_report
 from nise.report import gcp_route_file
+from nise.report import OCP_REPORT_TYPE_FILE_PREFIX
 from nise.report import ocp_create_report
 from nise.report import ocp_route_file
 from nise.report import post_payload_to_ingest_service
@@ -1629,6 +1631,188 @@ class OCPReportTestCase(TestCase):
             file_path = f"{os.getcwd()}/{month_name}-{year}-{cluster_id}-{report_type}.csv"
             if os.path.isfile(file_path):
                 os.remove(file_path)
+
+    @staticmethod
+    def _capture_insights_archives(insights_dir):
+        """Return a side_effect that saves uploaded Insights archives for inspection."""
+        archives = []
+
+        def _capture(_insights_upload, local_path):
+            dest = os.path.join(insights_dir, f"payload-{len(archives)}.tar.gz")
+            shutil.copy(local_path, dest)
+            archives.append(dest)
+
+        return archives, _capture
+
+    @staticmethod
+    def _read_archive_members(archive_path):
+        """Return sorted member basenames and parsed manifest from a payload archive."""
+        with tarfile.open(archive_path, "r:gz") as archive:
+            members = [os.path.basename(name.rstrip("/")) for name in archive.getnames() if name.strip("/")]
+            manifest_member = next(name for name in archive.getnames() if name.endswith("manifest.json"))
+            manifest = json.load(archive.extractfile(manifest_member))
+        return sorted(m for m in members if m), manifest
+
+    def test_ocp_bundled_payload_uses_operator_filenames(self):
+        """Default Insights packaging should bundle all CSVs with operator-like names."""
+        now = datetime.datetime.now().replace(microsecond=0, second=0, minute=0, hour=0)
+        yesterday = now - datetime.timedelta(days=1)
+        local_insights_upload = mkdtemp()
+        cluster_id = "bundle-cluster"
+        options = {
+            "start_date": yesterday,
+            "end_date": now,
+            "insights_upload": local_insights_upload,
+            "ocp_cluster_id": cluster_id,
+        }
+        fix_dates(options, "ocp")
+
+        archives, capture = self._capture_insights_archives(local_insights_upload)
+        with patch("nise.report.ocp_route_file", side_effect=capture):
+            ocp_create_report(options)
+
+        self.assertEqual(len(archives), 1)
+        members, manifest = self._read_archive_members(archives[0])
+        self.assertIn("manifest.json", members)
+        csv_members = [name for name in members if name.endswith(".csv")]
+        self.assertEqual(len(csv_members), len(COST_OCP_REPORT_TYPE_TO_COLS))
+        self.assertEqual(sorted(manifest["files"]), sorted(csv_members))
+
+        year_month = yesterday.strftime("%Y%m")
+        for report_type, prefix in OCP_REPORT_TYPE_FILE_PREFIX.items():
+            if report_type not in COST_OCP_REPORT_TYPE_TO_COLS:
+                continue
+            self.assertTrue(any(prefix in name and year_month in name for name in csv_members))
+
+        shutil.rmtree(local_insights_upload)
+
+    def test_ocp_legacy_payload_uploads_per_csv(self):
+        """Legacy Insights packaging should keep one archive per CSV."""
+        now = datetime.datetime.now().replace(microsecond=0, second=0, minute=0, hour=0)
+        yesterday = now - datetime.timedelta(days=1)
+        local_insights_upload = mkdtemp()
+        cluster_id = "legacy-cluster"
+        options = {
+            "start_date": yesterday,
+            "end_date": now,
+            "insights_upload": local_insights_upload,
+            "ocp_cluster_id": cluster_id,
+            "legacy_ocp_payload": True,
+        }
+        fix_dates(options, "ocp")
+
+        archives, capture = self._capture_insights_archives(local_insights_upload)
+        with patch("nise.report.ocp_route_file", side_effect=capture):
+            ocp_create_report(options)
+
+        self.assertEqual(len(archives), len(COST_OCP_REPORT_TYPE_TO_COLS))
+        for archive_path in archives:
+            members, manifest = self._read_archive_members(archive_path)
+            csv_members = [name for name in members if name.endswith(".csv")]
+            self.assertEqual(len(csv_members), 1)
+            self.assertEqual(len(manifest["files"]), len(COST_OCP_REPORT_TYPE_TO_COLS))
+            self.assertTrue(csv_members[0].endswith(".csv"))
+            self.assertIn("_openshift_report.", csv_members[0])
+
+        shutil.rmtree(local_insights_upload)
+
+    def test_ocp_row_limit_split_creates_sibling_payloads(self):
+        """Row-limit overflow should upload sibling payloads that share one full manifest."""
+        now = datetime.datetime.now().replace(microsecond=0, second=0, minute=0, hour=0)
+        yesterday = now - datetime.timedelta(days=1)
+        local_insights_upload = mkdtemp()
+        cluster_id = "split-cluster"
+        static_ocp_data = {
+            "generators": [
+                {
+                    "OCPGenerator": {
+                        "start_date": str(yesterday.date()),
+                        "end_date": str(now.date()),
+                        "nodes": [
+                            {
+                                "node": None,
+                                "node_name": "alpha",
+                                "cpu_cores": 2,
+                                "memory_gig": 4,
+                                "start_date": str(yesterday.date()),
+                                "end_date": str(now.date()),
+                                "namespaces": {
+                                    "namespace_ci": {
+                                        "pods": [
+                                            {
+                                                "pod": None,
+                                                "pod_name": "pod_name1",
+                                                "cpu_request": 5,
+                                                "mem_request_gig": 2,
+                                                "cpu_limit": 5,
+                                                "mem_limit_gig": 2,
+                                                "pod_seconds": 3600,
+                                            }
+                                        ]
+                                    }
+                                },
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+        options = {
+            "start_date": yesterday,
+            "end_date": now,
+            "insights_upload": local_insights_upload,
+            "ocp_cluster_id": cluster_id,
+            "static_report_data": static_ocp_data,
+            "row_limit": 5,
+        }
+        fix_dates(options, "ocp")
+
+        archives, capture = self._capture_insights_archives(local_insights_upload)
+        with patch("nise.report.ocp_route_file", side_effect=capture):
+            ocp_create_report(options)
+
+        self.assertGreater(len(archives), 1)
+        manifests = []
+        for archive_path in archives:
+            members, manifest = self._read_archive_members(archive_path)
+            csv_members = [name for name in members if name.endswith(".csv")]
+            self.assertEqual(len(csv_members), 1)
+            manifests.append(manifest)
+            self.assertGreater(len(manifest["files"]), 1)
+            self.assertTrue(any("cm-openshift-" in name for name in manifest["files"]))
+
+        self.assertTrue(all(manifest["uuid"] == manifests[0]["uuid"] for manifest in manifests))
+        self.assertTrue(all(manifest["files"] == manifests[0]["files"] for manifest in manifests))
+
+        shutil.rmtree(local_insights_upload)
+
+    def test_ocp_multi_month_archive_bundles_months(self):
+        """Multi-month archive mode should package both months into one payload."""
+        start = datetime.datetime(2024, 1, 31, tzinfo=datetime.UTC)
+        end = datetime.datetime(2024, 2, 1, tzinfo=datetime.UTC)
+        local_insights_upload = mkdtemp()
+        cluster_id = "multi-month-cluster"
+        options = {
+            "start_date": start,
+            "end_date": end,
+            "insights_upload": local_insights_upload,
+            "ocp_cluster_id": cluster_id,
+            "ocp_multi_month_archive": True,
+        }
+
+        archives, capture = self._capture_insights_archives(local_insights_upload)
+        with patch("nise.report.ocp_route_file", side_effect=capture):
+            ocp_create_report(options)
+
+        self.assertEqual(len(archives), 1)
+        members, manifest = self._read_archive_members(archives[0])
+        csv_members = [name for name in members if name.endswith(".csv")]
+        self.assertTrue(any("202401" in name for name in csv_members))
+        self.assertTrue(any("202402" in name for name in csv_members))
+        self.assertEqual(manifest["start"][:10], "2024-01-31")
+        self.assertEqual(manifest["end"][:10], "2024-02-01")
+
+        shutil.rmtree(local_insights_upload)
 
 
 class AzureReportTestCase(TestCase):
