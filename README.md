@@ -136,6 +136,13 @@ All of the deployment is driven entirely by a Github Action workflow, so if issu
         --ros-ocp-info                          Optional, Generate ROS for Openshift data.
         --constant-values-ros-ocp               Optional, Generate constant values for ROS for OpenShift data only
                                                 when used with the ros-ocp-info parameter.
+        --legacy-ocp-payload                    Optional, Use legacy per-CSV Insights packaging and
+                                                filenames. Default packages all report types into one
+                                                operator-like archive (or split sibling payloads when
+                                                --file-row-limit is exceeded).
+        --ocp-multi-month-archive               Optional, When the date range crosses months, package
+                                                all months into one archive instead of packaging each
+                                                month separately.
 
     Common YAML Options:
         -o, --output YAML_NAME                  REQUIRED, Output file path (i.e "large.yml").
@@ -174,8 +181,11 @@ All of the deployment is driven entirely by a Github Action workflow, so if issu
         populated.
 1.  If `--insights-upload` is specified and pointing to a URL endpoint,
     you must have `HCC_SERVICE_ACCOUNT_ID` and `HCC_SERVICE_ACCOUNT_SECRET` set in your
-    environment. Payloads for insights uploads will be split on a
-    per-file basis.
+    environment. By default Insights payloads are operator-like bundles
+    (all report CSVs in one archive). Use `--legacy-ocp-payload` for the
+    older per-CSV upload behavior. When `--file-row-limit` is exceeded,
+    each split file is uploaded as a separate payload that shares one
+    full manifest.
 1.  If `--static-report-file` is used start_date will default to first
     day of current month. `start_date: last_month` will be first day of
     previous month. `start_date: today` will start at the first hour of

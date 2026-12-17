@@ -327,6 +327,28 @@ def add_ocp_parser_args(parser):
         action="store_true",
         help="Generate ONLY ROS for Openshift data",
     )
+    parser.add_argument(
+        "--legacy-ocp-payload",
+        dest="legacy_ocp_payload",
+        required=False,
+        action="store_true",
+        help=(
+            "Use legacy Insights packaging: one archive per CSV with "
+            "pre-operator filename conventions. Default is operator-like "
+            "bundled archives."
+        ),
+    )
+    parser.add_argument(
+        "--ocp-multi-month-archive",
+        dest="ocp_multi_month_archive",
+        required=False,
+        action="store_true",
+        help=(
+            "When the date range crosses months, package all months into "
+            "one archive (or split sibling payloads) instead of packaging "
+            "each month separately."
+        ),
+    )
 
 
 def create_parser():
