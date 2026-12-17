@@ -59,6 +59,7 @@ from nise.report import _generate_azure_filename
 from nise.report import _get_generators
 from nise.report import _get_jsonl_generators
 from nise.report import _remove_files
+from nise.report import _tar_gzip_report
 from nise.report import _write_csv
 from nise.report import _write_jsonl
 from nise.report import _write_manifest
@@ -198,6 +199,34 @@ class MiscReportTestCase(TestCase):
     def test_remove_file_not_found(self):
         """Test file not found exception."""
         self.assertRaises(FileNotFoundError, _remove_files, ["error"])
+
+    def test_tar_gzip_report_drops_owner_ids(self):
+        """Test that archives carry no owner IDs, so pod UIDs do not add PAX uid/gid records."""
+        original_gettarinfo = tarfile.TarFile.gettarinfo
+
+        def openshift_owner(archive, *args, **kwargs):
+            # OpenShift assigns pod UIDs such as 1000680000, which do not fit the USTAR field.
+            tarinfo = original_gettarinfo(archive, *args, **kwargs)
+            tarinfo.uid = tarinfo.gid = 1000680000
+            tarinfo.uname = tarinfo.gname = "openshift"
+            return tarinfo
+
+        with TemporaryDirectory() as temp_dir:
+            Path(temp_dir, "manifest.json").write_text("{}")
+            Path(temp_dir, "report.csv").write_text("a,b\n1,2\n")
+            with patch.object(tarfile.TarFile, "gettarinfo", autospec=True, side_effect=openshift_owner):
+                archive_path = _tar_gzip_report(temp_dir)
+        try:
+            with tarfile.open(archive_path, "r:gz") as archive:
+                members = archive.getmembers()
+        finally:
+            os.remove(archive_path)
+
+        self.assertEqual({m.name for m in members if m.isfile()}, {"manifest.json", "report.csv"})
+        for member in members:
+            with self.subTest(member=member.name):
+                self.assertEqual((member.uid, member.gid, member.uname, member.gname), (0, 0, "", ""))
+                self.assertFalse({"uid", "gid", "uname", "gname"} & member.pax_headers.keys())
 
     def test_write_manifest(self):
         """Test the writing of the manifest data."""

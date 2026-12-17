@@ -165,12 +165,24 @@ def _gzip_report(report_path):
     return t_file.name
 
 
+def _strip_owner(tarinfo):
+    """Drop local file ownership from an archive member.
+
+    The receiver has no use for the generating host's owner. Owner IDs that do not
+    fit the USTAR field, such as the UIDs OpenShift assigns to pods, also make tarfile
+    write PAX uid and gid records, which strict upload endpoints reject.
+    """
+    tarinfo.uid = tarinfo.gid = 0
+    tarinfo.uname = tarinfo.gname = ""
+    return tarinfo
+
+
 def _tar_gzip_report(temp_dir):
     """Compress the report and manifest to tarfile."""
     t_file = NamedTemporaryFile(mode="w", suffix=".tar.gz", delete=False)
 
     with tarfile.open(t_file.name, "w:gz") as tar:
-        tar.add(temp_dir, arcname=os.path.sep)
+        tar.add(temp_dir, arcname=os.path.sep, filter=_strip_owner)
 
     return t_file.name
 
