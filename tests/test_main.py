@@ -382,6 +382,22 @@ class CommandLineTestCase(TestCase):
         is_valid, _ = _validate_provider_inputs(self.parser, options)
         self.assertTrue(is_valid)
 
+    def test_ocp_payload_flags(self):
+        """Test parsing of OCP packaging flags."""
+        args = [
+            "report",
+            "ocp",
+            "--start-date",
+            str(date.today()),
+            "--ocp-cluster-id",
+            "132",
+            "--legacy-ocp-payload",
+            "--ocp-multi-month-archive",
+        ]
+        options = vars(self.parser.parse_args(args))
+        self.assertTrue(options.get("legacy_ocp_payload"))
+        self.assertTrue(options.get("ocp_multi_month_archive"))
+
     def test_main_no_inputs(self):
         """
         Test execution of main without inputs.
